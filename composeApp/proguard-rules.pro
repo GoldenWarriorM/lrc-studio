@@ -33,3 +33,18 @@
 
 # Compose
 -dontwarn androidx.compose.**
+
+# Rhino runs YouTube's player script. Its Java-bean bridge needs java.beans,
+# which Android does not have and the player script never touches.
+-keep class org.mozilla.javascript.** { *; }
+-dontwarn org.mozilla.javascript.**
+-dontwarn java.beans.**
+
+# NewPipeExtractor loads its time-ago patterns reflectively.
+-keep class org.schabi.newpipe.extractor.timeago.patterns.** { *; }
+-dontwarn org.schabi.newpipe.extractor.**
+
+# jlargearrays (JTransforms) probes NIO's cleaner for direct buffers; the FFT
+# never takes that path on Android, and sun.misc.Cleaner does not exist there.
+-dontwarn sun.misc.**
+-dontwarn pl.edu.icm.jlargearrays.**
