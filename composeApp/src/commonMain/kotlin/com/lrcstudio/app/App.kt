@@ -33,6 +33,7 @@ import com.lrcstudio.app.ui.editor.EditorViewModel
 import com.lrcstudio.app.ui.SystemBackHandler
 import com.lrcstudio.app.ui.library.LibraryScreen
 import com.lrcstudio.app.ui.library.LibraryViewModel
+import com.lrcstudio.app.domain.autosync.AutoSyncController
 import com.lrcstudio.app.domain.autosync.createAutoSyncNotifier
 import com.lrcstudio.app.domain.autosync.createAutoSyncRunner
 import com.lrcstudio.app.domain.youtube.createYouTubeAudioSource
@@ -54,6 +55,14 @@ fun App(audioPlayer: AudioPlayer) {
     val autoSyncNotifier = remember { createAutoSyncNotifier() }
     // Owned by the app, not the editor: a download keeps going across screens.
     val youtubeSource = remember { createYouTubeAudioSource(storageDir) }
+    // Same for a sync run: it must survive leaving the editor and still save.
+    val autoSyncController = remember {
+        AutoSyncController(
+            runner = autoSyncRunner,
+            songRepository = songRepository,
+            notifier = autoSyncNotifier
+        )
+    }
     val libraryViewModel = remember { LibraryViewModel(songRepository) }
     val settings by settingsRepository.settings.collectAsState()
 
@@ -80,7 +89,8 @@ fun App(audioPlayer: AudioPlayer) {
                     audioPlayer = audioPlayer,
                     autoSyncRunner = autoSyncRunner,
                     settingsRepository = settingsRepository,
-                    autoSyncNotifier = autoSyncNotifier
+                    autoSyncNotifier = autoSyncNotifier,
+                    autoSyncController = autoSyncController
                 )
             }
             LaunchedEffect(songId) {
@@ -182,7 +192,8 @@ fun App(audioPlayer: AudioPlayer) {
                                         audioPlayer = audioPlayer,
                                         autoSyncRunner = autoSyncRunner,
                                         settingsRepository = settingsRepository,
-                                        autoSyncNotifier = autoSyncNotifier
+                                        autoSyncNotifier = autoSyncNotifier,
+                                        autoSyncController = autoSyncController
                                     )
                                     vm.loadSong(song.id)
                                     editorViewModel = vm

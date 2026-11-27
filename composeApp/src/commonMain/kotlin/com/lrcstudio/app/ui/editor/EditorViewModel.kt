@@ -8,9 +8,11 @@ import com.lrcstudio.app.data.repository.SettingsRepository
 import com.lrcstudio.app.data.repository.SongRepository
 import com.lrcstudio.app.domain.autosync.AutoSyncModel
 import com.lrcstudio.app.domain.autosync.AutoSyncModelRole
+import com.lrcstudio.app.domain.autosync.AutoSyncController
 import com.lrcstudio.app.domain.autosync.AutoSyncNotifier
 import com.lrcstudio.app.domain.autosync.AutoSyncOutcome
 import com.lrcstudio.app.domain.autosync.AutoSyncRequest
+import com.lrcstudio.app.domain.autosync.AutoSyncRunState
 import com.lrcstudio.app.domain.autosync.AutoSyncRunner
 import com.lrcstudio.app.domain.autosync.AutoSyncStage
 import com.lrcstudio.app.domain.autosync.ModelStatus
@@ -53,7 +55,9 @@ class EditorViewModel(
     private val autoSyncRunner: AutoSyncRunner? = null,
     private val settingsRepository: SettingsRepository? = null,
     /** Keeps a run visible (and the process alive) while the app is backgrounded. */
-    private val autoSyncNotifier: AutoSyncNotifier? = null
+    private val autoSyncNotifier: AutoSyncNotifier? = null,
+    /** App-level owner of the run, so leaving the editor does not cancel it. */
+    private val autoSyncController: AutoSyncController? = null
 ) {
     private val _state = MutableStateFlow(EditorState())
     val state: StateFlow<EditorState> = _state
@@ -82,6 +86,10 @@ class EditorViewModel(
                     )
                 }
             }
+        }
+        // The run outlives this editor; mirror whatever it is doing right now.
+        autoSyncController?.run?.let { runs ->
+            scope.launch { runs.collect { run -> onAutoSyncRunChanged(run) } }
         }
     }
 
@@ -177,6 +185,19 @@ class EditorViewModel(
         )
         _playsVocalStem.value = false
         _vocalStem.value = autoSyncRunner?.vocalStem(song.audioPath)
+        // A run for this song may still be going (or may have finished while the
+        // editor was closed): reopen the sheet with its progress or result.
+        autoSyncController?.run?.value?.takeIf { it.songId == song.id }?.let { live ->
+            _state.value = _state.value.copy(
+                autoSync = _state.value.autoSync.copy(
+                    open = true,
+                    busy = live.busy,
+                    stage = live.stage,
+                    result = live.outcome,
+                    error = live.error
+                )
+            )
+        }
         if (song.audioPath.isNotEmpty()) {
             val playerState = audioPlayer.state.value
             if (playerState.audioPath != song.audioPath || playerState.state == PlaybackState.IDLE) {
@@ -987,7 +1008,8 @@ class EditorViewModel(
     }
 
     fun release() {
-        if (_state.value.autoSync.busy) autoSyncNotifier?.cancel()
+        // The run belongs to AutoSyncController: leaving the editor must not
+        // cancel it or drop the result it is about to save.
         positionUpdateJob?.cancel()
         scope.cancel()
         audioPlayer.pause()
@@ -1028,16 +1050,19 @@ class EditorViewModel(
 
     // ---- Auto-sync ---------------------------------------------------------
 
-    private var autoSyncJob: Job? = null
+    private var appliedRunId = -1L
 
     fun openAutoSync() {
         val runner = autoSyncRunner ?: return
         val settings = settingsRepository?.settings?.value
+        val live = autoSyncController?.run?.value?.takeIf { it.songId == _state.value.song?.id }
         _state.value = _state.value.copy(
             autoSync = _state.value.autoSync.copy(
                 open = true,
-                error = null,
-                result = null,
+                busy = live?.busy ?: false,
+                stage = live?.stage,
+                result = live?.outcome,
+                error = live?.error,
                 models = runner.modelStatus.value,
                 alignmentModel = preferredAlignmentModel(),
                 separateVocals = settings?.autoSyncSeparateVocals ?: true,
@@ -1104,6 +1129,7 @@ class EditorViewModel(
     /** Starts the default workflow: decode, separate the vocals, align, apply. */
     fun startAutoSync() {
         val runner = autoSyncRunner ?: return
+        val controller = autoSyncController ?: return
         val state = _state.value
         val song = state.song ?: return
         if (state.autoSync.busy) return
@@ -1130,7 +1156,6 @@ class EditorViewModel(
             splitSyllables = state.autoSync.splitSyllables,
             alignmentModel = state.autoSync.alignmentModel
         )
-        val before = state.lyrics
         _state.value = _state.value.copy(
             autoSync = state.autoSync.copy(
                 busy = true,
@@ -1139,127 +1164,72 @@ class EditorViewModel(
                 error = null
             )
         )
-        autoSyncNotifier?.start("Preparing the audio…")
-        autoSyncJob = scope.launch {
-            val outcome = try {
-                withContext(Dispatchers.Default) {
-                    runner.run(request) { stage ->
-                        _state.value = _state.value.copy(
-                            autoSync = _state.value.autoSync.copy(stage = stage)
-                        )
-                        notifyStage(stage)
-                    }
-                }
-            } catch (cancel: CancellationException) {
-                autoSyncNotifier?.cancel()
-                _state.value = _state.value.copy(
-                    autoSync = _state.value.autoSync.copy(
-                        busy = false,
-                        stage = null,
-                        error = "Cancelled"
-                    )
-                )
-                return@launch
-            } catch (error: Throwable) {
-                // OutOfMemoryError is an Error, not an Exception: without this the
-                // process dies instead of showing the sheet's error row.
-                AutoSyncOutcome(
-                    lyrics = emptyList(),
-                    alignedLines = 0,
-                    skippedLines = 0,
-                    missingWords = 0,
-                    seconds = 0.0,
-                    separatedVocals = false,
-                    error = error.message ?: "Auto-sync failed"
-                )
-            }
-            if (outcome.error != null) {
-                autoSyncNotifier?.finish("Auto-sync failed", outcome.error)
-                _state.value = _state.value.copy(
-                    autoSync = _state.value.autoSync.copy(
-                        busy = false,
-                        stage = null,
-                        error = outcome.error
-                    )
-                )
-                return@launch
-            }
-            if (outcome.lyrics.isEmpty()) {
-                autoSyncNotifier?.cancel()
-                _state.value = _state.value.copy(
-                    autoSync = _state.value.autoSync.copy(
-                        busy = false,
-                        stage = null,
-                        error = "Nothing to apply"
-                    )
-                )
-                return@launch
-            }
-            autoSyncNotifier?.finish(
-                "Auto-sync finished",
-                "${outcome.alignedLines} lines placed · ${outcome.seconds.toInt()} s"
+        // The controller owns the run, so closing this editor no longer cancels
+        // it; the collector mirrors its progress (and its result) back here.
+        controller.start(song, request)
+    }
+
+    /** Mirrors the app-level run into this editor; applies its result exactly once. */
+    private fun onAutoSyncRunChanged(run: AutoSyncRunState?) {
+        val song = _state.value.song
+        if (run == null || song == null || run.songId != song.id) {
+            _state.value = _state.value.copy(
+                autoSync = _state.value.autoSync.copy(busy = false, stage = null, result = null)
             )
-            pushUndoSnapshot(before)
-            _vocalStem.value = autoSyncRunner?.vocalStem(song.audioPath)
+            return
+        }
+        _state.value = _state.value.copy(
+            autoSync = _state.value.autoSync.copy(
+                busy = run.busy,
+                stage = run.stage,
+                result = run.outcome,
+                error = run.error
+            )
+        )
+        val outcome = run.outcome ?: return
+        if (run.busy || appliedRunId == run.id) return
+        appliedRunId = run.id
+        // A fresh editor already loaded the saved lyrics, so only an editor that
+        // was open during the run still needs to swap them in.
+        if (_state.value.lyrics != outcome.lyrics) {
+            pushUndoSnapshot(run.before)
             _state.value = _state.value.copy(
                 lyrics = outcome.lyrics,
                 wordSyncMode = true,
-                autoSync = _state.value.autoSync.copy(
-                    busy = false,
-                    stage = null,
-                    result = outcome
-                )
+                song = song.copy(lyrics = outcome.lyrics, wordSyncEnabled = true)
             )
-            saveLyrics(outcome.lyrics)
+            _vocalStem.value = autoSyncRunner?.vocalStem(song.audioPath)
             saveWordSyncMode(true)
         }
     }
 
-    /** Mirrors the pipeline stage into the ongoing notification. */
-    private fun notifyStage(stage: AutoSyncStage) {
-        val notifier = autoSyncNotifier ?: return
-        when (stage) {
-            is AutoSyncStage.Decoding -> notifier.update(
-                "Reading the audio · ${(stage.fraction * 100).toInt()}%",
-                stage.fraction
-            )
-
-            is AutoSyncStage.Separating -> notifier.update(
-                "Separating the vocal · ${(stage.fraction * 100).toInt()}%",
-                stage.fraction
-            )
-
-            is AutoSyncStage.Aligning -> notifier.update(
-                if (stage.total > 0) "Aligning lines ${stage.done}/${stage.total}" else "Aligning lines",
-                if (stage.total > 0) stage.done.toFloat() / stage.total else null
-            )
-
-            AutoSyncStage.Preparing -> notifier.update("Preparing the audio…", null)
-        }
-    }
-
     fun cancelAutoSync() {
-        autoSyncNotifier?.cancel()
-        autoSyncJob?.cancel()
-        autoSyncJob = null
-        _state.value = _state.value.copy(
-            autoSync = _state.value.autoSync.copy(busy = false, stage = null, error = "Cancelled")
-        )
+        autoSyncController?.cancel()
     }
 
     /** Reverts the run as one step and closes the sheet. */
     fun revertAutoSync() {
-        undo()
+        val before = autoSyncController?.run?.value?.before
+        autoSyncController?.revert()
+        if (before != null) {
+            _state.value = _state.value.copy(
+                lyrics = before,
+                wordSyncMode = before.any { it.words.isNotEmpty() },
+                song = _state.value.song?.copy(lyrics = before)
+            )
+        }
         _state.value = _state.value.copy(autoSync = AutoSyncUiState())
     }
 
     fun dismissAutoSyncResult() {
+        autoSyncController?.dismiss()
         _state.value = _state.value.copy(
             autoSync = _state.value.autoSync.copy(result = null, open = false)
         )
     }
 
     fun dismissAutoSyncError() {
+        autoSyncController?.clearError()
         _state.value = _state.value.copy(autoSync = _state.value.autoSync.copy(error = null))
     }
 
