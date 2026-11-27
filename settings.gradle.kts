@@ -22,6 +22,13 @@ dependencyResolutionManagement {
             }
         }
         mavenCentral()
+        // NewPipeExtractor resolves the YouTube stream URLs, plus its nanojson fork.
+        maven {
+            url = uri("https://jitpack.io")
+            content {
+                includeGroupByRegex("com\\.github\\.[Tt]eam[Nn]ew[Pp]ipe")
+            }
+        }
     }
 }
 

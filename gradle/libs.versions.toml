@@ -8,6 +8,8 @@ coroutines = "1.8.1"
 activity-compose = "1.9.3"
 serialization-json = "1.7.3"
 fop = "2.11"
+onnxruntime = "1.29.0"
+jtransforms = "3.1"
 
 [libraries]
 koin-core = { module = "io.insert-koin:koin-core", version.ref = "koin" }
@@ -19,6 +21,9 @@ kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutine
 activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity-compose" }
 serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization-json" }
 fop = { module = "org.apache.xmlgraphics:fop-core", version.ref = "fop" }
+onnxruntime = { module = "com.microsoft.onnxruntime:onnxruntime", version.ref = "onnxruntime" }
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
+jtransforms = { module = "com.github.wendykierp:JTransforms", version.ref = "jtransforms" }
 
 [plugins]
 androidApplication = { id = "com.android.application", version.ref = "agp" }

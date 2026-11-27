@@ -4,7 +4,16 @@ import androidx.compose.runtime.Immutable
 import com.lrcstudio.app.data.model.LrcLine
 import com.lrcstudio.app.data.model.Song
 import com.lrcstudio.app.data.model.WordTimestamp
+import com.lrcstudio.app.data.repository.SettingsRepository
 import com.lrcstudio.app.data.repository.SongRepository
+import com.lrcstudio.app.domain.autosync.AutoSyncModel
+import com.lrcstudio.app.domain.autosync.AutoSyncModelRole
+import com.lrcstudio.app.domain.autosync.AutoSyncNotifier
+import com.lrcstudio.app.domain.autosync.AutoSyncOutcome
+import com.lrcstudio.app.domain.autosync.AutoSyncRequest
+import com.lrcstudio.app.domain.autosync.AutoSyncRunner
+import com.lrcstudio.app.domain.autosync.AutoSyncStage
+import com.lrcstudio.app.domain.autosync.ModelStatus
 import com.lrcstudio.app.domain.usecase.Punctuation
 import com.lrcstudio.app.domain.usecase.SyncUseCase
 import com.lrcstudio.app.ui.player.AudioPlayer
@@ -33,33 +42,53 @@ data class EditorState(
     val showPlaybackOptions: Boolean = false,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
-    /** A text edit waiting for the user to choose what happens to the word timings. */
-    val pendingTextEdit: PendingTextEdit? = null
-)
-
-/** New text for an already word-timed line, waiting for a timing decision. */
-@Immutable
-data class PendingTextEdit(
-    val lineIndex: Int,
-    val text: String
+    /** Auto-sync sheet: open state, model statuses, progress and the last result. */
+    val autoSync: AutoSyncUiState = AutoSyncUiState()
 )
 
 class EditorViewModel(
     private val songRepository: SongRepository,
     private val syncUseCase: SyncUseCase,
-    val audioPlayer: AudioPlayer
+    val audioPlayer: AudioPlayer,
+    private val autoSyncRunner: AutoSyncRunner? = null,
+    private val settingsRepository: SettingsRepository? = null,
+    /** Keeps a run visible (and the process alive) while the app is backgrounded. */
+    private val autoSyncNotifier: AutoSyncNotifier? = null
 ) {
     private val _state = MutableStateFlow(EditorState())
     val state: StateFlow<EditorState> = _state
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var positionUpdateJob: Job? = null
 
+    // The separated vocal of the open song, when a previous run cached it. The
+    // player can then switch between the mix and the stem for A/B checking.
+    private val _vocalStem = MutableStateFlow<String?>(null)
+    val vocalStem: StateFlow<String?> = _vocalStem
+    private val _playsVocalStem = MutableStateFlow(false)
+    val playsVocalStem: StateFlow<Boolean> = _playsVocalStem
+
     private val undoStack = mutableListOf<List<LrcLine>>()
     private val redoStack = mutableListOf<List<LrcLine>>()
     private var nextUid = 0
 
-    private fun pushUndo() {
-        undoStack.add(_state.value.lyrics)
+    init {
+        // The runner owns model downloads, so this only mirrors their status; a
+        // download started here keeps going after the editor is closed.
+        autoSyncRunner?.let { runner ->
+            scope.launch {
+                runner.modelStatus.collect { statuses ->
+                    _state.value = _state.value.copy(
+                        autoSync = _state.value.autoSync.copy(models = statuses)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun pushUndo() = pushUndoSnapshot(_state.value.lyrics)
+
+    private fun pushUndoSnapshot(before: List<LrcLine>) {
+        undoStack.add(before)
         if (undoStack.size > MAX_UNDO) undoStack.removeFirst()
         redoStack.clear()
         _state.value = _state.value.copy(canUndo = true, canRedo = false)
@@ -146,6 +175,8 @@ class EditorViewModel(
             canUndo = false,
             canRedo = false
         )
+        _playsVocalStem.value = false
+        _vocalStem.value = autoSyncRunner?.vocalStem(song.audioPath)
         if (song.audioPath.isNotEmpty()) {
             val playerState = audioPlayer.state.value
             if (playerState.audioPath != song.audioPath || playerState.state == PlaybackState.IDLE) {
@@ -229,6 +260,25 @@ class EditorViewModel(
         audioPlayer.seekTo(positionMs)
     }
 
+    /**
+     * Swaps playback between the full mix and the separated vocal of the open
+     * song, keeping the position and the play/pause state. The stem only exists
+     * when auto-sync separated this track before.
+     */
+    fun toggleVocalStem() {
+        val song = _state.value.song ?: return
+        val stem = _vocalStem.value ?: return
+        if (song.audioPath.isEmpty()) return
+        val playerState = audioPlayer.state.value
+        val wasPlaying = playerState.state == PlaybackState.PLAYING
+        val position = playerState.currentPosition
+        val useStem = !_playsVocalStem.value
+        _playsVocalStem.value = useStem
+        audioPlayer.load(if (useStem) stem else song.audioPath)
+        if (position > 0L) audioPlayer.seekTo(position)
+        if (wasPlaying) audioPlayer.play()
+    }
+
     fun toggleRecording() {
         _state.value = _state.value.copy(
             isRecording = !_state.value.isRecording
@@ -279,6 +329,23 @@ class EditorViewModel(
     }
 
     /**
+     * Removes the captured end of the line (the closing bracket) while every
+     * word keeps its start, so it no longer needs a full line reset.
+     */
+    fun clearLineEnd(lineIndex: Int) {
+        val lyrics = _state.value.lyrics
+        val line = lyrics.getOrNull(lineIndex) ?: return
+        if (line.words.none { it.endTime > 0L }) return
+        pushUndo()
+        val words = line.words.map { if (it.endTime > 0L) it.copy(endTime = 0L) else it }
+        val newLyrics = lyrics.toMutableList().apply {
+            set(lineIndex, line.copy(words = words))
+        }
+        _state.value = _state.value.copy(lyrics = newLyrics)
+        saveLyrics(newLyrics)
+    }
+
+    /**
      * [lineIndex] is the card the text field belongs to; passing it keeps a stale
      * shared editing index from applying the text to the wrong line.
      */
@@ -291,46 +358,23 @@ class EditorViewModel(
             _state.value = _state.value.copy(editingLineIndex = -1, editingText = "")
             return
         }
-        // Any word-level markup is at risk here, not only a fully timed line:
-        // the words would no longer match the text the user just typed.
-        if (line.words.isNotEmpty()) {
-            // A word-timed line cannot silently take new text: the words would no
-            // longer match their timestamps, so ask what to do with the markup.
-            _state.value = _state.value.copy(
-                editingLineIndex = -1,
-                editingText = "",
-                pendingTextEdit = PendingTextEdit(idx, text)
-            )
-            return
-        }
         pushUndo()
-        // Untimed lines take the new text directly; any stale word split is dropped
-        // so the line is not still showing the words of its previous text.
-        val newLyrics = syncUseCase.retextLine(_state.value.lyrics, idx, text, keepTiming = false)
+        // A word-timed line keeps its timings: the old word times move onto the new
+        // words in order and words that are new simply start untimed. Clearing the
+        // line stays a deliberate gesture (swipe / the clear button). While the
+        // line has no word markup the text is taken as is.
+        val newLyrics = syncUseCase.retextLine(
+            state.lyrics,
+            idx,
+            text,
+            keepTiming = line.words.isNotEmpty()
+        )
         _state.value = _state.value.copy(
             lyrics = newLyrics,
             editingLineIndex = -1,
             editingText = ""
         )
         saveLyrics(newLyrics)
-    }
-
-    /** Applies the pending text edit, keeping the old word timings where possible. */
-    fun resolveTextEdit(keepTiming: Boolean) {
-        val pending = _state.value.pendingTextEdit ?: return
-        pushUndo()
-        val newLyrics = syncUseCase.retextLine(
-            _state.value.lyrics,
-            pending.lineIndex,
-            pending.text,
-            keepTiming
-        )
-        _state.value = _state.value.copy(lyrics = newLyrics, pendingTextEdit = null)
-        saveLyrics(newLyrics)
-    }
-
-    fun dismissTextEdit() {
-        _state.value = _state.value.copy(pendingTextEdit = null)
     }
 
     fun deleteLine(lineIndex: Int) {
@@ -468,14 +512,22 @@ class EditorViewModel(
         saveLyrics(newLyrics)
     }
 
-    fun importAudio(audioPath: String) {
+    /**
+     * [title] and [artist] come from a source the file itself does not describe
+     * (a YouTube video); they win over the tags found in the file.
+     */
+    fun importAudio(audioPath: String, title: String? = null, artist: String? = null) {
         val song = _state.value.song ?: return
         scope.launch(Dispatchers.IO) {
             val meta = extractAudioMetadata(audioPath)
             val updated = song.copy(
                 audioPath = audioPath,
-                title = if (meta.title.isNotBlank()) meta.title else song.title,
-                artist = if (meta.artist.isNotBlank()) meta.artist else song.artist,
+                title = title?.takeIf { it.isNotBlank() }
+                    ?: meta.title.takeIf { it.isNotBlank() }
+                    ?: song.title,
+                artist = artist?.takeIf { it.isNotBlank() }
+                    ?: meta.artist.takeIf { it.isNotBlank() }
+                    ?: song.artist,
                 album = if (meta.album.isNotBlank()) meta.album else song.album,
                 composer = if (meta.composer.isNotBlank()) meta.composer else song.composer
             )
@@ -537,31 +589,74 @@ class EditorViewModel(
         saveLyrics(next)
     }
 
-    /** Marks the whole line as a background / harmony vocal ([bg: ...] in ELRC). */
-    fun setLineBackground(lineIndex: Int, isBackground: Boolean) {
-        updateLine(lineIndex) { it.copy(isBackground = isBackground) }
+    /**
+     * The single BG action, with its scope taken from the word cursor: on the
+     * first word (or on a line without words) the whole line is marked, from the
+     * second word on only the words from the cursor to the end of the line.
+     *
+     * The whole-line form keeps word roles in sync with the line flag, because
+     * `[bg: …]` ignores per-word roles and a line turned back into a normal one
+     * would otherwise stay lit as background.
+     */
+    fun toggleBackgroundAtCursor(lineIndex: Int, wordIndex: Int) {
+        val line = _state.value.lyrics.getOrNull(lineIndex) ?: return
+        if (line.words.isEmpty() || wordIndex <= 0) {
+            updateLine(lineIndex) { current ->
+                val isBackground = !current.isBackground
+                val role = if (isBackground) VocalRole.BACKGROUND else VocalRole.MAIN
+                current.copy(
+                    isBackground = isBackground,
+                    words = current.words.map { word ->
+                        if (word.role == role) word else word.copy(role = role)
+                    }
+                )
+            }
+            return
+        }
+        toggleWordsBackgroundFrom(lineIndex, wordIndex)
     }
 
     /**
-     * Makes a single word a background vocal, so it leaves the lead line and is
-     * drawn as the smaller [bg: ...] block underneath with its own timing.
+     * Marks every word from [wordIndex] to the end of the line as a background
+     * vocal, so that tail leaves the lead line and is drawn as the smaller
+     * [bg: ...] block underneath with its own timing. When they are all already
+     * background the range goes back to the lead.
+     *
+     * A whole-line `[bg: …]` line is turned back into a normal line first: that
+     * form ignores per-word roles, so the range would otherwise be invisible.
      */
-    fun toggleWordBackground(lineIndex: Int, wordIndex: Int) {
+    private fun toggleWordsBackgroundFrom(lineIndex: Int, wordIndex: Int) {
         val line = _state.value.lyrics.getOrNull(lineIndex) ?: return
-        val word = line.words.getOrNull(wordIndex) ?: return
-        val role = if (word.role == VocalRole.MAIN) VocalRole.BACKGROUND else VocalRole.MAIN
+        if (wordIndex !in line.words.indices) return
+        val tailIsBackground = line.words.drop(wordIndex).all { it.role != VocalRole.MAIN }
+        val makeBackground = line.isBackground || !tailIsBackground
         updateLine(lineIndex) { current ->
-            val words = current.words.toMutableList()
-            words[wordIndex] = words[wordIndex].copy(role = role)
-            current.copy(words = words)
+            val words = current.words.mapIndexed { index, word ->
+                val role = when {
+                    index >= wordIndex && makeBackground -> VocalRole.BACKGROUND
+                    index >= wordIndex -> VocalRole.MAIN
+                    // The line flag is cleared below, so the words in front of the
+                    // cursor need an explicit lead role instead of the implicit one.
+                    current.isBackground -> VocalRole.MAIN
+                    else -> word.role
+                }
+                if (role == word.role) word else word.copy(role = role)
+            }
+            current.copy(words = words, isBackground = false)
         }
     }
 
-    /** Syllable pieces are glued together, so "melt"+"ing" reads as "melting". */
+    /**
+     * Syllable pieces are glued together, so "melt"+"ing" reads as "melting".
+     * A chip the user is still typing in can be empty: it never adds a space.
+     */
     private fun joinWordText(words: List<WordTimestamp>): String = buildString {
-        words.forEachIndexed { index, word ->
-            if (index > 0 && !word.joinsPrevious) append(' ')
+        var written = false
+        words.forEach { word ->
+            if (word.text.isEmpty()) return@forEach
+            if (written && !word.joinsPrevious) append(' ')
             append(word.text)
+            written = true
         }
     }
 
@@ -721,6 +816,31 @@ class EditorViewModel(
         }
     }
 
+    /**
+     * Closes the last started word of [lineIndex] at the playback position. The
+     * last line of a song has no following line to sit on, so it is closed from
+     * its own first word instead.
+     */
+    fun endLineAtPosition(lineIndex: Int) {
+        val s = _state.value
+        val line = s.lyrics.getOrNull(lineIndex) ?: return
+        val position = audioPlayer.state.value.currentPosition
+        if (position <= 0L) return
+        val wordIdx = line.words.indexOfLast { it.startTime > 0L }
+        if (wordIdx < 0) return
+        val word = line.words[wordIdx]
+        if (position <= word.startTime) return
+        pushUndo()
+        val words = line.words.toMutableList().apply {
+            set(wordIdx, word.copy(endTime = position))
+        }
+        val newLyrics = s.lyrics.toMutableList().apply {
+            set(lineIndex, line.copy(words = words))
+        }
+        _state.value = _state.value.copy(lyrics = newLyrics)
+        saveLyrics(newLyrics)
+    }
+
     fun captureWordTimestamp() {
         val s = _state.value
         if (!s.wordSyncMode) return
@@ -810,7 +930,29 @@ class EditorViewModel(
         val word = line.words.getOrNull(wordIndex) ?: return
         pushUndo()
         val newWords = line.words.toMutableList()
-        newWords[wordIndex] = word.copy(startTime = 0L)
+        // The word's end belongs to the same mark: leaving it behind would keep
+        // the line's closing bracket on a word that is no longer timed.
+        newWords[wordIndex] = word.copy(startTime = 0L, endTime = 0L)
+        val newLyrics = lyrics.toMutableList()
+        newLyrics[lineIndex] = line.copy(words = newWords)
+        _state.value = _state.value.copy(lyrics = newLyrics)
+        saveLyrics(newLyrics)
+    }
+
+    /** Drops the timings of several words of one line as a single undo step. */
+    fun clearWordTimings(lineIndex: Int, wordIndices: Set<Int>) {
+        val lyrics = _state.value.lyrics
+        val line = lyrics.getOrNull(lineIndex) ?: return
+        val targets = wordIndices.filter { index ->
+            val word = line.words.getOrNull(index)
+            word != null && (word.startTime > 0L || word.endTime > 0L)
+        }
+        if (targets.isEmpty()) return
+        pushUndo()
+        val newWords = line.words.toMutableList()
+        targets.forEach { index ->
+            newWords[index] = newWords[index].copy(startTime = 0L, endTime = 0L)
+        }
         val newLyrics = lyrics.toMutableList()
         newLyrics[lineIndex] = line.copy(words = newWords)
         _state.value = _state.value.copy(lyrics = newLyrics)
@@ -845,9 +987,21 @@ class EditorViewModel(
     }
 
     fun release() {
+        if (_state.value.autoSync.busy) autoSyncNotifier?.cancel()
         positionUpdateJob?.cancel()
         scope.cancel()
         audioPlayer.pause()
+        // Never leave the rest of the app playing the cached vocal stem.
+        if (_playsVocalStem.value) {
+            _state.value.song?.let { song ->
+                if (song.audioPath.isNotEmpty()) {
+                    val position = audioPlayer.state.value.currentPosition
+                    _playsVocalStem.value = false
+                    audioPlayer.load(song.audioPath)
+                    if (position > 0L) audioPlayer.seekTo(position)
+                }
+            }
+        }
         val s = _state.value
         s.song?.let { song ->
             kotlinx.coroutines.runBlocking(Dispatchers.IO) {
@@ -870,6 +1024,243 @@ class EditorViewModel(
             }
             _state.value = _state.value.copy(song = updated)
         }
+    }
+
+    // ---- Auto-sync ---------------------------------------------------------
+
+    private var autoSyncJob: Job? = null
+
+    fun openAutoSync() {
+        val runner = autoSyncRunner ?: return
+        val settings = settingsRepository?.settings?.value
+        _state.value = _state.value.copy(
+            autoSync = _state.value.autoSync.copy(
+                open = true,
+                error = null,
+                result = null,
+                models = runner.modelStatus.value,
+                alignmentModel = preferredAlignmentModel(),
+                separateVocals = settings?.autoSyncSeparateVocals ?: true,
+                splitSyllables = settings?.autoSyncSyllables ?: true
+            )
+        )
+    }
+
+    /**
+     * The saved checkpoint when it is installed, otherwise any installed one so
+     * an update that defaults to the English post-train never blocks a user who
+     * only has the multilingual model downloaded.
+     */
+    private fun preferredAlignmentModel(): AutoSyncModel {
+        val saved = AutoSyncModel.byId(settingsRepository?.settings?.value?.autoSyncAlignmentModel)
+            ?: AutoSyncModel.defaultAlignment
+        val statuses = autoSyncRunner?.modelStatus?.value.orEmpty()
+        if (statuses[saved] is ModelStatus.Ready) return saved
+        return AutoSyncModel.alignmentModels.firstOrNull { statuses[it] is ModelStatus.Ready } ?: saved
+    }
+
+    fun setAutoSyncAlignmentModel(model: AutoSyncModel) {
+        if (model.role != AutoSyncModelRole.ALIGNMENT) return
+        settingsRepository?.setAutoSyncAlignmentModel(model.id)
+        _state.value = _state.value.copy(
+            autoSync = _state.value.autoSync.copy(alignmentModel = model, error = null)
+        )
+    }
+
+    fun closeAutoSync() {
+        _state.value = _state.value.copy(autoSync = _state.value.autoSync.copy(open = false))
+    }
+
+    fun setAutoSyncSeparateVocals(enabled: Boolean) {
+        settingsRepository?.setAutoSyncSeparateVocals(enabled)
+        _state.value = _state.value.copy(autoSync = _state.value.autoSync.copy(separateVocals = enabled))
+    }
+
+    fun setAutoSyncSyllables(enabled: Boolean) {
+        settingsRepository?.setAutoSyncSyllables(enabled)
+        _state.value = _state.value.copy(autoSync = _state.value.autoSync.copy(splitSyllables = enabled))
+    }
+
+    fun downloadAutoSyncModel(model: AutoSyncModel) {
+        val runner = autoSyncRunner ?: return
+        // Runs in the runner's own scope, so it survives leaving the editor.
+        runner.startDownload(model)
+    }
+
+    fun deleteAutoSyncModel(model: AutoSyncModel) {
+        val runner = autoSyncRunner ?: return
+        runner.delete(model)
+        updateModelStatus(model, runner.status(model))
+    }
+
+    private fun updateModelStatus(model: AutoSyncModel, status: ModelStatus) {
+        _state.value = _state.value.copy(
+            autoSync = _state.value.autoSync.copy(
+                models = _state.value.autoSync.models + (model to status)
+            )
+        )
+    }
+
+    /** Starts the default workflow: decode, separate the vocals, align, apply. */
+    fun startAutoSync() {
+        val runner = autoSyncRunner ?: return
+        val state = _state.value
+        val song = state.song ?: return
+        if (state.autoSync.busy) return
+        if (song.audioPath.isEmpty()) {
+            _state.value = _state.value.copy(
+                autoSync = state.autoSync.copy(error = "Add audio to this song first")
+            )
+            return
+        }
+        if (runner.status(state.autoSync.alignmentModel) !is ModelStatus.Ready) {
+            _state.value = _state.value.copy(
+                autoSync = state.autoSync.copy(
+                    error = "Download the \"${state.autoSync.alignmentModel.title}\" model first"
+                )
+            )
+            return
+        }
+        val separate = state.autoSync.separateVocals &&
+            runner.status(AutoSyncModel.SEPARATION) is ModelStatus.Ready
+        val request = AutoSyncRequest(
+            audioPath = song.audioPath,
+            lines = state.lyrics,
+            separateVocals = separate,
+            splitSyllables = state.autoSync.splitSyllables,
+            alignmentModel = state.autoSync.alignmentModel
+        )
+        val before = state.lyrics
+        _state.value = _state.value.copy(
+            autoSync = state.autoSync.copy(
+                busy = true,
+                stage = AutoSyncStage.Preparing,
+                result = null,
+                error = null
+            )
+        )
+        autoSyncNotifier?.start("Preparing the audio…")
+        autoSyncJob = scope.launch {
+            val outcome = try {
+                withContext(Dispatchers.Default) {
+                    runner.run(request) { stage ->
+                        _state.value = _state.value.copy(
+                            autoSync = _state.value.autoSync.copy(stage = stage)
+                        )
+                        notifyStage(stage)
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                autoSyncNotifier?.cancel()
+                _state.value = _state.value.copy(
+                    autoSync = _state.value.autoSync.copy(
+                        busy = false,
+                        stage = null,
+                        error = "Cancelled"
+                    )
+                )
+                return@launch
+            } catch (error: Throwable) {
+                // OutOfMemoryError is an Error, not an Exception: without this the
+                // process dies instead of showing the sheet's error row.
+                AutoSyncOutcome(
+                    lyrics = emptyList(),
+                    alignedLines = 0,
+                    skippedLines = 0,
+                    missingWords = 0,
+                    seconds = 0.0,
+                    separatedVocals = false,
+                    error = error.message ?: "Auto-sync failed"
+                )
+            }
+            if (outcome.error != null) {
+                autoSyncNotifier?.finish("Auto-sync failed", outcome.error)
+                _state.value = _state.value.copy(
+                    autoSync = _state.value.autoSync.copy(
+                        busy = false,
+                        stage = null,
+                        error = outcome.error
+                    )
+                )
+                return@launch
+            }
+            if (outcome.lyrics.isEmpty()) {
+                autoSyncNotifier?.cancel()
+                _state.value = _state.value.copy(
+                    autoSync = _state.value.autoSync.copy(
+                        busy = false,
+                        stage = null,
+                        error = "Nothing to apply"
+                    )
+                )
+                return@launch
+            }
+            autoSyncNotifier?.finish(
+                "Auto-sync finished",
+                "${outcome.alignedLines} lines placed · ${outcome.seconds.toInt()} s"
+            )
+            pushUndoSnapshot(before)
+            _vocalStem.value = autoSyncRunner?.vocalStem(song.audioPath)
+            _state.value = _state.value.copy(
+                lyrics = outcome.lyrics,
+                wordSyncMode = true,
+                autoSync = _state.value.autoSync.copy(
+                    busy = false,
+                    stage = null,
+                    result = outcome
+                )
+            )
+            saveLyrics(outcome.lyrics)
+            saveWordSyncMode(true)
+        }
+    }
+
+    /** Mirrors the pipeline stage into the ongoing notification. */
+    private fun notifyStage(stage: AutoSyncStage) {
+        val notifier = autoSyncNotifier ?: return
+        when (stage) {
+            is AutoSyncStage.Decoding -> notifier.update(
+                "Reading the audio · ${(stage.fraction * 100).toInt()}%",
+                stage.fraction
+            )
+
+            is AutoSyncStage.Separating -> notifier.update(
+                "Separating the vocal · ${(stage.fraction * 100).toInt()}%",
+                stage.fraction
+            )
+
+            is AutoSyncStage.Aligning -> notifier.update(
+                if (stage.total > 0) "Aligning lines ${stage.done}/${stage.total}" else "Aligning lines",
+                if (stage.total > 0) stage.done.toFloat() / stage.total else null
+            )
+
+            AutoSyncStage.Preparing -> notifier.update("Preparing the audio…", null)
+        }
+    }
+
+    fun cancelAutoSync() {
+        autoSyncNotifier?.cancel()
+        autoSyncJob?.cancel()
+        autoSyncJob = null
+        _state.value = _state.value.copy(
+            autoSync = _state.value.autoSync.copy(busy = false, stage = null, error = "Cancelled")
+        )
+    }
+
+    /** Reverts the run as one step and closes the sheet. */
+    fun revertAutoSync() {
+        undo()
+        _state.value = _state.value.copy(autoSync = AutoSyncUiState())
+    }
+
+    fun dismissAutoSyncResult() {
+        _state.value = _state.value.copy(
+            autoSync = _state.value.autoSync.copy(result = null, open = false)
+        )
+    }
+
+    fun dismissAutoSyncError() {
+        _state.value = _state.value.copy(autoSync = _state.value.autoSync.copy(error = null))
     }
 
     private fun saveWordSyncMode(enabled: Boolean) {

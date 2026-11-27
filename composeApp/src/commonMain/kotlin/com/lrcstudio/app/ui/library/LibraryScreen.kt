@@ -338,7 +338,7 @@ private fun PasteLyricsDialog(
                 OutlinedTextField(
                     value = lyrics,
                     onValueChange = { lyrics = it },
-                    label = { Text("Paste or type lyrics (one line per verse)") },
+                    label = { Text("Paste lyrics, or a whole LRC with [mm:ss.xx] timings") },
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 160.dp, max = 300.dp),

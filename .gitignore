@@ -41,3 +41,10 @@ composeApp/local.properties
 
 # Local agent instructions
 AGENTS.md
+
+# Python caches from the auto-sync scripts
+__pycache__/
+*.pyc
+
+# Large local test track; the scripts take any --audio path
+scripts/autosync/testdata/*.opus

@@ -5,6 +5,25 @@ import com.lrcstudio.app.data.model.VocalRole
 
 object LrcParser {
 
+    private val LINE_STAMP = Regex("""\[\d{1,3}:\d{2}[.:]\d{2,3}]""")
+
+    /** Whether [content] carries at least one `[mm:ss.xx]` line stamp. */
+    fun looksLikeLrc(content: String): Boolean =
+        content.lineSequence().any { LINE_STAMP.containsMatchIn(it) }
+
+    /**
+     * Text pasted by the user: a whole LRC (timestamps, and word tags if present)
+     * is parsed into timed lines, while plain lyrics stay plain, one line per
+     * verse. Metadata tags such as `[ti:]` are dropped, as in [parse].
+     */
+    fun parsePasted(content: String): List<LrcLine> {
+        val plain = content.lines()
+            .filter { it.isNotBlank() }
+            .mapIndexed { i, line -> LrcLine(text = line.trim(), index = i) }
+        if (!looksLikeLrc(content)) return plain
+        return parse(content).ifEmpty { plain }
+    }
+
     fun parse(content: String): List<LrcLine> {
         val lines = content.lines().filter { it.isNotBlank() }
         val result = mutableListOf<LrcLine>()

@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lrcstudio.app.data.repository.AppSettings
+import com.lrcstudio.app.domain.autosync.AutoSyncRunner
 import com.lrcstudio.app.data.repository.SettingsRepository
 import com.lrcstudio.app.theme.AccentPreset
 import com.lrcstudio.app.theme.LocalSnapSurface
@@ -39,6 +40,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen(
     settingsRepository: SettingsRepository,
+    autoSyncRunner: AutoSyncRunner,
     onNavigateToDeveloper: () -> Unit = {}
 ) {
     val settings by settingsRepository.settings.collectAsState()
@@ -92,6 +94,12 @@ fun SettingsScreen(
                     onCustomSelect = { settingsRepository.setCustomAccentColor(it) }
                 )
             }
+
+            AutoSyncSettingsSection(
+                runner = autoSyncRunner,
+                settings = settings,
+                settingsRepository = settingsRepository
+            )
 
             SettingsSection("Preview (beta)") {
                 SettingsRow(

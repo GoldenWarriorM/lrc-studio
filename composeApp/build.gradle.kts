@@ -37,6 +37,18 @@ kotlin {
             implementation("org.apache.xmlgraphics:fop-core:${libs.versions.fop.get()}") {
                 isTransitive = false
             }
+            // Mixed-radix real FFT for the vocal separator: MDX-Net's 7680-point
+            // window is not a power of two, so a hand-written radix-2 FFT will not do.
+            implementation(libs.jtransforms)
+            // YouTube extraction for the editor's link import. Rhino runs the
+            // player script that signs stream URLs; the engine wrapper (which
+            // needs javax.script, absent on Android) is dropped, and Rhino itself
+            // is pinned to the Java 8 build Android can run.
+            implementation("com.github.teamnewpipe:NewPipeExtractor:0.27.1") {
+                exclude(group = "org.mozilla", module = "rhino")
+                exclude(group = "org.mozilla", module = "rhino-engine")
+            }
+            implementation("org.mozilla:rhino:1.7.15")
         }
 
         commonMain.dependencies {
@@ -58,6 +70,7 @@ kotlin {
             implementation(libs.media3.exoplayer)
             implementation(libs.media3.ui)
             implementation(libs.kotlinx.coroutines.android)
+            implementation(libs.onnxruntime.android)
         }
 
         named("jvmMain") {
@@ -65,8 +78,26 @@ kotlin {
                 implementation(compose.desktop.currentOs)
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:${libs.versions.coroutines.get()}")
                 implementation("net.java.dev.jna:jna:5.14.0")
+                implementation(libs.onnxruntime)
             }
         }
+
+        // Parity test for the auto-sync decoder: run it with a HubertFA model
+        // unpacked locally (see scripts/autosync/README.md).
+        named("jvmTest") {
+            dependencies {
+                implementation(kotlin("test"))
+                implementation(libs.serialization.json)
+            }
+        }
+    }
+}
+
+// The auto-sync parity test prints what it compared, which is the useful part
+// when it is skipped or mismatched.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    testLogging {
+        showStandardStreams = true
     }
 }
 

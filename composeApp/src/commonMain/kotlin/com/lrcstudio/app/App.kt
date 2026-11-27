@@ -33,6 +33,9 @@ import com.lrcstudio.app.ui.editor.EditorViewModel
 import com.lrcstudio.app.ui.SystemBackHandler
 import com.lrcstudio.app.ui.library.LibraryScreen
 import com.lrcstudio.app.ui.library.LibraryViewModel
+import com.lrcstudio.app.domain.autosync.createAutoSyncNotifier
+import com.lrcstudio.app.domain.autosync.createAutoSyncRunner
+import com.lrcstudio.app.domain.youtube.createYouTubeAudioSource
 import com.lrcstudio.app.ui.picker.rememberAudioFilePickerLauncher
 import com.lrcstudio.app.ui.picker.rememberLrcFilePickerLauncher
 import com.lrcstudio.app.ui.player.AudioPlayer
@@ -47,6 +50,10 @@ fun App(audioPlayer: AudioPlayer) {
     val storageDir = rememberStorageDir()
     val songRepository = remember { SongRepository(storageDir) }
     val settingsRepository = remember { SettingsRepository(storageDir) }
+    val autoSyncRunner = remember { createAutoSyncRunner(storageDir) }
+    val autoSyncNotifier = remember { createAutoSyncNotifier() }
+    // Owned by the app, not the editor: a download keeps going across screens.
+    val youtubeSource = remember { createYouTubeAudioSource(storageDir) }
     val libraryViewModel = remember { LibraryViewModel(songRepository) }
     val settings by settingsRepository.settings.collectAsState()
 
@@ -67,7 +74,14 @@ fun App(audioPlayer: AudioPlayer) {
         val song = songRepository.getById(songId)
         if (song != null) {
             val vm = remember(songId) {
-                EditorViewModel(songRepository, SyncUseCase(), audioPlayer)
+                EditorViewModel(
+                    songRepository = songRepository,
+                    syncUseCase = SyncUseCase(),
+                    audioPlayer = audioPlayer,
+                    autoSyncRunner = autoSyncRunner,
+                    settingsRepository = settingsRepository,
+                    autoSyncNotifier = autoSyncNotifier
+                )
             }
             LaunchedEffect(songId) {
                 vm.loadSong(songId)
@@ -165,7 +179,10 @@ fun App(audioPlayer: AudioPlayer) {
                                     val vm = EditorViewModel(
                                         songRepository = songRepository,
                                         syncUseCase = SyncUseCase(),
-                                        audioPlayer = audioPlayer
+                                        audioPlayer = audioPlayer,
+                                        autoSyncRunner = autoSyncRunner,
+                                        settingsRepository = settingsRepository,
+                                        autoSyncNotifier = autoSyncNotifier
                                     )
                                     vm.loadSong(song.id)
                                     editorViewModel = vm
@@ -195,6 +212,7 @@ fun App(audioPlayer: AudioPlayer) {
                                     },
                                     onSave = { },
                                     onImportAudioFile = launchAudioPicker,
+                                    youtubeSource = youtubeSource,
                                     compactControls = settings.compactControls,
                                     swipeDeleteThresholdDp = settings.swipeDeleteThresholdDp,
                                     swipeActivationThresholdDp = settings.swipeActivationThresholdDp,
@@ -225,6 +243,7 @@ fun App(audioPlayer: AudioPlayer) {
                         is Screen.Settings -> {
                             SettingsScreen(
                                 settingsRepository = settingsRepository,
+                                autoSyncRunner = autoSyncRunner,
                                 onNavigateToDeveloper = {
                                     navDirection = NavDirection.Forward
                                     screenName = "developer"

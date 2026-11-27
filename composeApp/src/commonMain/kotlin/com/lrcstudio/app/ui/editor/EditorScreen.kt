@@ -36,6 +36,16 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -72,6 +82,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -82,10 +93,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lrcstudio.app.data.model.VocalRole
+import com.lrcstudio.app.data.model.WordTimestamp
 import com.lrcstudio.app.domain.usecase.Punctuation
 import com.lrcstudio.app.domain.usecase.RomanizationPack
 import com.lrcstudio.app.domain.usecase.RomanizationWord
 import com.lrcstudio.app.domain.usecase.romanizeLyricWords
+import com.lrcstudio.app.domain.youtube.YouTubeAudioSource
+import com.lrcstudio.app.domain.youtube.YouTubeAudioState
 import com.lrcstudio.app.data.parser.LrcParser
 import com.lrcstudio.app.data.parser.RichsyncValidator
 import com.lrcstudio.app.data.parser.TtmlGenerator
@@ -97,6 +111,7 @@ import com.lrcstudio.app.ui.player.PlayerBar
 import com.lrcstudio.app.util.rememberFileExistsChecker
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -107,6 +122,8 @@ fun EditorScreen(
     onBack: () -> Unit,
     onSave: () -> Unit,
     onImportAudioFile: () -> Unit,
+    /** Downloads and caches audio from a YouTube link; null hides that entry point. */
+    youtubeSource: YouTubeAudioSource? = null,
     compactControls: Boolean = false,
     swipeDeleteThresholdDp: Int = 130,
     swipeActivationThresholdDp: Int = 20,
@@ -133,6 +150,8 @@ fun EditorScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val playerState by viewModel.audioPlayer.state.collectAsState()
+    val vocalStem by viewModel.vocalStem.collectAsState()
+    val playsVocalStem by viewModel.playsVocalStem.collectAsState()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
@@ -142,6 +161,7 @@ fun EditorScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf<Int?>(null) }
     var showSaveDialog by remember { mutableStateOf(false) }
+    var showYouTubeDialog by remember { mutableStateOf(false) }
     var autoScrollEnabled by remember { mutableStateOf(true) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
     var isPreviewMode by remember { mutableStateOf(false) }
@@ -153,6 +173,16 @@ fun EditorScreen(
     var pendingOverwriteContent by remember { mutableStateOf<String?>(null) }
     var pendingOverwriteFileName by remember { mutableStateOf("") }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val idleYouTubeState = remember { MutableStateFlow<YouTubeAudioState>(YouTubeAudioState.Idle) }
+    val youtubeState by (youtubeSource?.state ?: idleYouTubeState).collectAsState()
+    LaunchedEffect(youtubeState) {
+        val ready = youtubeState as? YouTubeAudioState.Ready ?: return@LaunchedEffect
+        viewModel.importAudio(ready.track.path, ready.track.title, ready.track.artist)
+        youtubeSource?.reset()
+        showYouTubeDialog = false
+        snackbarHostState.showSnackbar("Added ${ready.track.title}")
+    }
 
     // Romanization only changes what the cards render: words, timings and every
     // export keep the original characters.
@@ -431,6 +461,10 @@ fun EditorScreen(
                                             onWordClearTime = { wi ->
                                                 viewModel.clearWordTimestamp(item.index, wi)
                                             },
+                                            onClearLineEnd = { viewModel.clearLineEnd(item.index) },
+                                            onClearWordTimings = {
+                                                viewModel.clearWordTimings(item.index, it)
+                                            },
                                             onEditFocus = {
                                                 // The IME shrinks the list; put the card being
                                                 // edited at the top so the field stays visible.
@@ -492,6 +526,7 @@ fun EditorScreen(
                         if (state.song?.audioPath.isNullOrEmpty()) {
                             ImportAudioButton(
                                 onClick = onImportAudioFile,
+                                onYouTube = { showYouTubeDialog = true },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -509,6 +544,9 @@ fun EditorScreen(
                                 onSpeedClick = { showSpeedDialog = true },
                                 compactControls = compactControls,
                                 speedBelowSeek = true,
+                                stemAvailable = vocalStem != null,
+                                usingStem = playsVocalStem,
+                                onToggleStem = { viewModel.toggleVocalStem() },
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                             )
                         }
@@ -625,6 +663,22 @@ fun EditorScreen(
                                     )
                                 }
 
+                                if (!isPreviewMode) {
+                                    FilledTonalIconButton(
+                                        onClick = { viewModel.openAutoSync() },
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                            containerColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f),
+                                            contentColor = MaterialTheme.colorScheme.tertiary
+                                        )
+                                    ) {
+                                        Icon(
+                                            Icons.Default.AutoAwesome,
+                                            contentDescription = "Auto-sync"
+                                        )
+                                    }
+                                }
+
                                 if (!isPreviewMode && isEnhancedLrcEnabled) {
                                     val wordSyncActive = state.wordSyncMode
                                     FilledTonalIconButton(
@@ -681,7 +735,6 @@ fun EditorScreen(
                             val richsyncLine = state.lyrics.getOrNull(state.selectedLineIndex)
                             RichsyncToolsRow(
                                 agent = richsyncLine?.agent ?: 0,
-                                isBackground = richsyncLine?.isBackground == true,
                                 issueCount = RichsyncValidator.validate(state.lyrics).size,
                                 hasSyllables = state.lyrics.any { line ->
                                     line.words.any { it.joinsPrevious }
@@ -695,10 +748,13 @@ fun EditorScreen(
                                     }
                                 },
                                 onAgentChange = { viewModel.setLineAgent(state.selectedLineIndex, it) },
+                                anyBackground = richsyncLine?.let { line ->
+                                    line.isBackground || line.words.any { it.role != VocalRole.MAIN }
+                                } == true,
                                 onBackgroundToggle = {
-                                    viewModel.setLineBackground(
+                                    viewModel.toggleBackgroundAtCursor(
                                         state.selectedLineIndex,
-                                        richsyncLine?.isBackground != true
+                                        state.wordCursorIndex
                                     )
                                 },
                                 onShowIssues = { showRichsyncIssues = true },
@@ -729,9 +785,19 @@ fun EditorScreen(
                             val atLineStart = state.wordSyncMode &&
                                 firstWordIndex >= 0 &&
                                 state.wordCursorIndex == firstWordIndex
-                            val showEnd = atLineStart && state.selectedLineIndex > 0
-                            val canEnd = showEnd && state.lyrics.take(state.selectedLineIndex)
-                                .any { l -> l.words.any { it.startTime > 0L } }
+                            // End normally closes the line before the cursor. The
+                            // last line has no following line to sit on, so there it
+                            // closes that line itself once the cursor reaches its last
+                            // timed word (which is where capturing the line leaves it).
+                            val lastTimedWord = captureLine?.words
+                                ?.indexOfLast { it.startTime > 0L } ?: -1
+                            val endOwnLine = state.selectedLineIndex == state.lyrics.lastIndex &&
+                                lastTimedWord >= 0 &&
+                                state.wordCursorIndex == lastTimedWord
+                            val showEnd = endOwnLine || (atLineStart && state.selectedLineIndex > 0)
+                            val canEnd = showEnd && (endOwnLine ||
+                                state.lyrics.take(state.selectedLineIndex)
+                                    .any { l -> l.words.any { it.startTime > 0L } })
                             val endAlpha by animateFloatAsState(
                                 targetValue = if (showEnd) 1f else 0f,
                                 animationSpec = spring(
@@ -803,7 +869,11 @@ fun EditorScreen(
                                         .clip(RoundedCornerShape(24.dp))
                                         .background(MaterialTheme.colorScheme.secondaryContainer)
                                         .clickable(enabled = canEnd) {
-                                            viewModel.endPreviousWordAtPosition()
+                                            if (endOwnLine) {
+                                                viewModel.endLineAtPosition(state.selectedLineIndex)
+                                            } else {
+                                                viewModel.endPreviousWordAtPosition()
+                                            }
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -1033,6 +1103,9 @@ fun EditorScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = { showYouTubeDialog = true }) {
+                            Icon(Icons.Default.Link, contentDescription = "Play from YouTube")
+                        }
                         IconButton(onClick = onImportAudioFile) {
                             Icon(Icons.Default.LibraryMusic, contentDescription = "Switch track")
                         }
@@ -1054,6 +1127,7 @@ fun EditorScreen(
                     if (state.song?.audioPath.isNullOrEmpty()) {
                         ImportAudioButton(
                             onClick = onImportAudioFile,
+                            onYouTube = { showYouTubeDialog = true },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -1070,6 +1144,9 @@ fun EditorScreen(
                             },
                             onSpeedClick = { showSpeedDialog = true },
                             compactControls = compactControls,
+                            stemAvailable = vocalStem != null,
+                            usingStem = playsVocalStem,
+                            onToggleStem = { viewModel.toggleVocalStem() },
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                         )
                     }
@@ -1202,6 +1279,22 @@ fun EditorScreen(
                                 )
                             }
 
+                            if (!isPreviewMode) {
+                                FilledTonalIconButton(
+                                    onClick = { viewModel.openAutoSync() },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f),
+                                        contentColor = MaterialTheme.colorScheme.tertiary
+                                    )
+                                ) {
+                                    Icon(
+                                        Icons.Default.AutoAwesome,
+                                        contentDescription = "Auto-sync"
+                                    )
+                                }
+                            }
+
                             if (!isPreviewMode && isEnhancedLrcEnabled) {
                                 val wordSyncActive = state.wordSyncMode
                                 FilledTonalIconButton(
@@ -1300,7 +1393,6 @@ fun EditorScreen(
                         val richsyncLine = state.lyrics.getOrNull(state.selectedLineIndex)
                         RichsyncToolsRow(
                             agent = richsyncLine?.agent ?: 0,
-                            isBackground = richsyncLine?.isBackground == true,
                             issueCount = RichsyncValidator.validate(state.lyrics).size,
                             hasSyllables = state.lyrics.any { line ->
                                 line.words.any { it.joinsPrevious }
@@ -1315,20 +1407,13 @@ fun EditorScreen(
                                 }
                             },
                             onAgentChange = { viewModel.setLineAgent(state.selectedLineIndex, it) },
-                            wordBackground = richsyncLine
-                                ?.words
-                                ?.getOrNull(state.wordCursorIndex)
-                                ?.let { it.role != VocalRole.MAIN },
-                            onWordBackgroundToggle = {
-                                viewModel.toggleWordBackground(
+                            anyBackground = richsyncLine?.let { line ->
+                                line.isBackground || line.words.any { it.role != VocalRole.MAIN }
+                            } == true,
+                            onBackgroundToggle = {
+                                viewModel.toggleBackgroundAtCursor(
                                     state.selectedLineIndex,
                                     state.wordCursorIndex
-                                )
-                            },
-                            onBackgroundToggle = {
-                                viewModel.setLineBackground(
-                                    state.selectedLineIndex,
-                                    richsyncLine?.isBackground != true
                                 )
                             },
                             onShowIssues = { showRichsyncIssues = true },
@@ -1404,6 +1489,10 @@ fun EditorScreen(
                                         },
                                         onWordClearTime = { wi ->
                                             viewModel.clearWordTimestamp(item.index, wi)
+                                        },
+                                        onClearLineEnd = { viewModel.clearLineEnd(item.index) },
+                                        onClearWordTimings = {
+                                            viewModel.clearWordTimings(item.index, it)
                                         },
                                         onEditFocus = {
                                             scope.launch {
@@ -1516,9 +1605,17 @@ fun EditorScreen(
                             firstWordIndex >= 0 &&
                             state.wordCursorIndex == firstWordIndex
                         // Nothing to close before the very first line of the song.
-                        val showEnd = atLineStart && state.selectedLineIndex > 0
-                        val canEnd = showEnd && state.lyrics.take(state.selectedLineIndex)
-                            .any { l -> l.words.any { it.startTime > 0L } }
+                        // On the last line, whose end has no next line to be set
+                        // from, End closes that line at its own last timed word.
+                        val lastTimedWord = captureLine?.words
+                            ?.indexOfLast { it.startTime > 0L } ?: -1
+                        val endOwnLine = state.selectedLineIndex == state.lyrics.lastIndex &&
+                            lastTimedWord >= 0 &&
+                            state.wordCursorIndex == lastTimedWord
+                        val showEnd = endOwnLine || (atLineStart && state.selectedLineIndex > 0)
+                        val canEnd = showEnd && (endOwnLine ||
+                            state.lyrics.take(state.selectedLineIndex)
+                                .any { l -> l.words.any { it.startTime > 0L } })
                         val endAlpha by animateFloatAsState(
                             targetValue = if (showEnd) 1f else 0f,
                             animationSpec = spring(
@@ -1594,7 +1691,11 @@ fun EditorScreen(
                                     .clip(RoundedCornerShape(24.dp))
                                     .background(MaterialTheme.colorScheme.secondaryContainer)
                                     .clickable(enabled = canEnd) {
-                                        viewModel.endPreviousWordAtPosition()
+                                        if (endOwnLine) {
+                                            viewModel.endLineAtPosition(state.selectedLineIndex)
+                                        } else {
+                                            viewModel.endPreviousWordAtPosition()
+                                        }
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1732,42 +1833,6 @@ fun EditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showSyllableConfirm = false }) { Text("Cancel") }
-            }
-        )
-    }
-
-    state.pendingTextEdit?.let { pending ->
-        val oldWords = state.lyrics.getOrNull(pending.lineIndex)?.words?.size ?: 0
-        val newWords = pending.text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissTextEdit() },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("Line is word-timed") },
-            text = {
-                Text(
-                    "\"${pending.text}\" replaces text that already has word markup.\n\n" +
-                        "Keep timings maps the old word times onto the new words in order, " +
-                        "so most of the markup survives; extra words stay untimed.\n\n" +
-                        "Clear timings drops every word timestamp and leaves line-synced " +
-                        "text only." +
-                        if (oldWords > 0 && newWords != oldWords) {
-                            "\n\nWord count changes from $oldWords to $newWords: the first " +
-                                "${minOf(oldWords, newWords)} words take the old timings, the " +
-                                "rest stay untimed."
-                        } else {
-                            ""
-                        }
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.resolveTextEdit(keepTiming = true) }) {
-                    Text("Keep timings")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.resolveTextEdit(keepTiming = false) }) {
-                    Text("Clear timings")
-                }
             }
         )
     }
@@ -1949,6 +2014,15 @@ fun EditorScreen(
         )
     }
 
+    if (showYouTubeDialog && youtubeSource != null) {
+        YouTubeAudioDialog(
+            state = youtubeState,
+            onDismiss = { showYouTubeDialog = false },
+            onDownload = { link -> youtubeSource.download(link) },
+            onCancelDownload = { youtubeSource.cancel() }
+        )
+    }
+
     if (showSpeedDialog) {
         var input by remember { mutableStateOf("%.2f".format(speed)) }
         AlertDialog(
@@ -1990,6 +2064,24 @@ fun EditorScreen(
         )
     }
 
+    if (state.autoSync.open) {
+        AutoSyncSheet(
+            state = state.autoSync,
+            hasAudio = !state.song?.audioPath.isNullOrEmpty(),
+            onDismiss = { viewModel.closeAutoSync() },
+            onDownload = { viewModel.downloadAutoSyncModel(it) },
+            onDelete = { viewModel.deleteAutoSyncModel(it) },
+            onSelectModel = { viewModel.setAutoSyncAlignmentModel(it) },
+            onSeparateChange = { viewModel.setAutoSyncSeparateVocals(it) },
+            onSyllablesChange = { viewModel.setAutoSyncSyllables(it) },
+            onStart = { viewModel.startAutoSync() },
+            onCancel = { viewModel.cancelAutoSync() },
+            onRevert = { viewModel.revertAutoSync() },
+            onDismissResult = { viewModel.dismissAutoSyncResult() },
+            onDismissError = { viewModel.dismissAutoSyncError() }
+        )
+    }
+
     if (showOverwriteConfirm) {
         AlertDialog(
             onDismissRequest = { showOverwriteConfirm = false },
@@ -2026,10 +2118,8 @@ fun EditorScreen(
 @Composable
 private fun RichsyncToolsRow(
     agent: Int,
-    isBackground: Boolean,
-    /** Background state of the word under the cursor, or null when there is none. */
-    wordBackground: Boolean? = null,
-    onWordBackgroundToggle: () -> Unit = {},
+    /** Something on the selected line is a background vocal: the line or a word. */
+    anyBackground: Boolean = false,
     issueCount: Int,
     hasSyllables: Boolean,
     onMergeSyllables: () -> Unit,
@@ -2078,24 +2168,18 @@ private fun RichsyncToolsRow(
                 }
             )
         }
-        // One chip, two scopes: with a word cursor it toggles that word only (the
-        // inline [bg: …] block under the line), otherwise the whole line.
+        // One tap, two scopes by cursor position: on the first word it marks the
+        // whole line, from the second word on only the words to its right, which
+        // is how a background phrase is usually sung.
         RichsyncChip(
             label = "BG",
-            selected = wordBackground ?: isBackground,
-            onClick = {
-                if (wordBackground != null) onWordBackgroundToggle() else onBackgroundToggle()
-            },
+            selected = anyBackground,
+            onClick = onBackgroundToggle,
             onLongPress = {
                 onHint(
-                    if (wordBackground != null) {
-                        "Background word: it leaves the lead line and is drawn as the smaller " +
-                            "block underneath, lit by its own timestamp. Tap again to restore it."
-                    } else {
-                        "Background vocals: the line is shown quieter and italic, and exported " +
-                            "as a [bg:…] fragment / background agent. Put the word cursor on a word " +
-                            "to mark just that word."
-                    }
+                    "Background vocals. With the word cursor on the first word the whole " +
+                        "line is marked; from the second word only the words to its right. " +
+                        "Tap again to clear it. Exported as a [bg:…] block under the line."
                 )
             }
         )
@@ -2411,6 +2495,10 @@ private fun LyricLineCard(
     onWordSeek: ((Int) -> Unit)? = null,
     /** Double tap on a word: drop just that word's timestamp. */
     onWordClearTime: ((Int) -> Unit)? = null,
+    /** Drop the captured end of the line without touching the word timings. */
+    onClearLineEnd: (() -> Unit)? = null,
+    /** Drop the timings of the words covered by the text selection. */
+    onClearWordTimings: ((Set<Int>) -> Unit)? = null,
     /** The text field was focused: the keyboard is opening over the list. */
     onEditFocus: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -2806,29 +2894,17 @@ private fun LyricLineCard(
                 }
 
                 if (isEditing) {
-                    OutlinedTextField(
-                        value = editingText,
-                        onValueChange = onEditChange,
-                        modifier = Modifier
-                            .weight(1f)
-                            .onFocusChanged { if (it.isFocused) onEditFocus?.invoke() },
-                        // A lyric line can be long: let the field wrap and grow
-                        // instead of scrolling the text sideways in one line.
-                        singleLine = false,
-                        minLines = 1,
-                        textStyle = MaterialTheme.typography.bodyMedium,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MaterialTheme.colorScheme.primary
-                        )
+                    EditingLineField(
+                        text = editingText,
+                        words = line.words,
+                        endMs = line.words.maxOfOrNull { it.endTime } ?: 0L,
+                        onTextChange = onEditChange,
+                        onDone = onEditDone,
+                        onClearEnd = { onClearLineEnd?.invoke() },
+                        onClearWordTimings = { onClearWordTimings?.invoke(it) },
+                        onFocus = onEditFocus,
+                        modifier = Modifier.weight(1f)
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    IconButton(onClick = onEditDone, modifier = Modifier.size(32.dp)) {
-                        Icon(
-                            Icons.Default.Check,
-                            contentDescription = "Done",
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
                 } else if (wordSyncMode && line.words.isNotEmpty()) {
                     FlowRow(
                         modifier = Modifier
@@ -3197,6 +3273,295 @@ private fun parseTimestampMs(input: String): Long? {
     return minutes * 60000 + seconds * 1000 + hundredths * 10
 }
 
+/**
+ * The ordinary text field for a line, with a highlight painted over the words
+ * that already carry a timing and the captured line end as a real marker pill
+ * inside the text flow. Editing works as usual — words can be added, removed and
+ * changed — the timings are an overlay on the letters, not chips.
+ */
+@Composable
+private fun EditingLineField(
+    text: String,
+    words: List<WordTimestamp>,
+    endMs: Long,
+    onTextChange: (String) -> Unit,
+    onDone: () -> Unit,
+    onClearEnd: () -> Unit,
+    onClearWordTimings: (Set<Int>) -> Unit,
+    onFocus: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    var value by remember {
+        mutableStateOf(TextFieldValue(text, TextRange(text.length)))
+    }
+    var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var endPillWidth by remember { mutableStateOf(0) }
+    val ranges = remember(value.text, words) { wordRangesInText(value.text, words) }
+    // The marker's own text is laid out invisibly after the line, so the text
+    // wraps around it and the pill is drawn exactly where it landed.
+    // Non-breaking spaces keep the marker one unbreakable run, so it wraps whole
+    // to the next line instead of leaving its bracket at the edge; the trailing
+    // ones keep the reserved room a little wider than the pill.
+    val marker = if (endMs > 0L) " \u00A0⊣\u00A0${formatWordTime(endMs)}\u00A0\u00A0" else null
+    val overlay = remember(ranges, marker) {
+        TimedWordsOverlay(
+            ranges = ranges,
+            tint = accent.copy(alpha = 0.28f),
+            marker = marker
+        )
+    }
+    // Words covered by the selection: the context menu can drop their markers.
+    val selectedTimedWords = remember(value.selection, ranges, words) {
+        if (value.selection.collapsed) {
+            emptySet()
+        } else {
+            ranges.mapIndexedNotNull { index, range ->
+                val word = words.getOrNull(index)
+                val timed = word != null && (word.startTime > 0L || word.endTime > 0L)
+                if (timed && !range.isEmpty() &&
+                    range.first <= value.selection.max &&
+                    range.last >= value.selection.min
+                ) {
+                    index
+                } else {
+                    null
+                }
+            }.toSet()
+        }
+    }
+    val selectionToolbar = rememberSelectionToolbar(
+        customLabel = when (selectedTimedWords.size) {
+            0 -> null
+            1 -> "Remove timing"
+            else -> "Remove ${selectedTimedWords.size} timings"
+        },
+        onCustomAction = { onClearWordTimings(selectedTimedWords) }
+    )
+    val outline = RoundedCornerShape(4.dp)
+
+    Column(modifier = modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(outline)
+                    .border(1.dp, accent.copy(alpha = 0.5f), outline)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                CompositionLocalProvider(LocalTextToolbar provides selectionToolbar) {
+                    BasicTextField(
+                        value = value,
+                        onValueChange = {
+                            value = it
+                            onTextChange(it.text)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { if (it.isFocused) onFocus?.invoke() },
+                        // A lyric line can be long: let the field wrap and grow
+                        // instead of scrolling the text sideways in one line.
+                        singleLine = false,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        cursorBrush = SolidColor(accent),
+                        visualTransformation = overlay,
+                        onTextLayout = { textLayout = it }
+                    )
+                }
+                val layout = textLayout
+                // The marker starts one character after the text (the space in
+                // front of it), which is also where it wrapped to if it did.
+                val markerOffset = value.text.length + 1
+                if (marker != null && layout != null &&
+                    markerOffset <= layout.layoutInput.text.length
+                ) {
+                    val caret = layout.getCursorRect(markerOffset)
+                    val density = LocalDensity.current
+                    // Keep the pill inside the text column: the reserved room is
+                    // laid out in the text size, which can be a little narrower.
+                    val maxLeft = (layout.size.width - endPillWidth).coerceAtLeast(0)
+                    val left = minOf(caret.left.toInt(), maxLeft)
+                    EndMarkerPill(
+                        label = "⊣ ${formatWordTime(endMs)}",
+                        onClick = onClearEnd,
+                        modifier = Modifier
+                            .offset(
+                                x = with(density) { left.toDp() },
+                                y = with(density) { caret.top.toDp() }
+                            )
+                            .height(with(density) { caret.height.toDp() })
+                            .onSizeChanged { endPillWidth = it.width }
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            IconButton(onClick = onDone, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    Icons.Default.Check,
+                    contentDescription = "Done",
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+
+}
+
+/** The captured line end, as a pill that sits inside the text flow. */
+@Composable
+private fun EndMarkerPill(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = MaterialTheme.colorScheme.primary
+                        Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(accent.copy(alpha = 0.22f))
+            .clickable(onClick = onClick)
+            .padding(start = 5.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            maxLines = 1
+        )
+        Icon(
+            Icons.Default.Close,
+            contentDescription = "Remove line end",
+            tint = accent,
+            modifier = Modifier
+                .padding(start = 3.dp)
+                .size(12.dp)
+        )
+    }
+}
+
+/** How many tokens ahead a word may have moved after something was typed before it. */
+private const val WORD_MATCH_LOOKAHEAD = 6
+
+/**
+ * Where each word sits in the text being edited, so its timing can be drawn over
+ * its letters. Words are matched to the tokens of the text by their own text, not
+ * by fixed offsets: letters typed inside a word stay inside its marker, a word
+ * added in front of it does not shift every marker after it, and a word that was
+ * deleted simply loses its marker.
+ */
+private fun wordRangesInText(text: String, words: List<WordTimestamp>): List<IntRange> {
+    if (words.isEmpty()) return emptyList()
+    val ranges = MutableList(words.size) { IntRange.EMPTY }
+    val groups = syncWordGroups(words)
+    val expected = groups.map { group -> group.joinToString("") { words[it].text } }
+    val tokens = Regex("\\S+").findAll(text).toList()
+    var tokenIndex = 0
+    groups.forEachIndexed { groupIndex, group ->
+        val token = tokens.getOrNull(tokenIndex) ?: return@forEachIndexed
+        if (token.value != expected[groupIndex] && token.value == expected.getOrNull(groupIndex + 1)) {
+            // This word is gone from the text: no marker, and it takes no token.
+            return@forEachIndexed
+        }
+        val match = (tokenIndex..minOf(tokens.lastIndex, tokenIndex + WORD_MATCH_LOOKAHEAD))
+            .firstOrNull { tokens[it].value == expected[groupIndex] }
+        val target = tokens[match ?: tokenIndex]
+        tokenIndex = (match ?: tokenIndex) + 1
+        if (group.count() == 1) {
+            // One word owns its whole token, so letters typed inside it are
+            // covered by its marker as well.
+            if (words[group.first].startTime > 0L) ranges[group.first] = target.range
+            return@forEachIndexed
+        }
+        // Syllable pieces share one token: each keeps its share of it, exact
+        // while the token is untouched and proportional after a retype.
+        var position = 0
+        for (wordIndex in group) {
+            val remaining = target.value.length - position
+            if (remaining <= 0) break
+            val left = (wordIndex..group.last).sumOf { words[it].text.length }.coerceAtLeast(1)
+            val width = (remaining * words[wordIndex].text.length / left).coerceIn(1, remaining)
+            val start = target.range.first + position
+            if (words[wordIndex].startTime > 0L) ranges[wordIndex] = start until (start + width)
+            position += width
+        }
+    }
+    return ranges
+}
+
+/**
+ * Word indices grouped the way they are sung: a word and the syllables glued to
+ * it, ignoring the character limit the renderer uses for wrapping.
+ */
+private fun syncWordGroups(words: List<WordTimestamp>): List<IntRange> {
+    if (words.isEmpty()) return emptyList()
+    val groups = mutableListOf<IntRange>()
+    var start = 0
+    words.forEachIndexed { index, word ->
+        if (index > 0 && !word.joinsPrevious) {
+            groups.add(start until index)
+            start = index
+        }
+    }
+    groups.add(start until words.size)
+    return groups
+}
+
+/** Paints the timing highlight behind the letters and the end marker after them. */
+private class TimedWordsOverlay(
+    private val ranges: List<IntRange>,
+    private val tint: Color,
+    private val marker: String?
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val originalLength = text.length
+        val annotated = buildAnnotatedString {
+            append(text)
+            ranges.forEach { range ->
+                if (range.isEmpty()) return@forEach
+                val start = range.first.coerceIn(0, length)
+                val end = (range.last + 1).coerceIn(0, length)
+                if (end > start) addStyle(SpanStyle(background = tint), start, end)
+            }
+            if (marker != null) {
+                val start = length
+                append(marker)
+                // Only the room is reserved here: the real pill is drawn on top.
+                addStyle(SpanStyle(color = Color.Transparent), start, length)
+            }
+        }
+        return TransformedText(
+            annotated,
+            if (marker == null) {
+                OffsetMapping.Identity
+            } else {
+                AppendedTextMapping(originalLength)
+            }
+        )
+    }
+}
+
+/**
+ * The end marker is drawn after the text, so caret offsets inside the text map
+ * one to one and anything on the marker maps back to the end of the text.
+ */
+private class AppendedTextMapping(private val originalLength: Int) : OffsetMapping {
+    override fun originalToTransformed(offset: Int): Int = offset.coerceIn(0, originalLength)
+    override fun transformedToOriginal(offset: Int): Int = offset.coerceIn(0, originalLength)
+}
+
+/** `m:ss.hh`, short enough for a button label. */
+private fun formatWordTime(ms: Long): String {
+    val totalSeconds = ms / 1000
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+    val hundredths = (ms % 1000) / 10
+    return "$minutes:${seconds.toString().padStart(2, '0')}.${hundredths.toString().padStart(2, '0')}"
+}
+
 @Composable
 private fun InsertLineButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Card(
@@ -3536,33 +3901,49 @@ private fun SyllableSeam(timed: Boolean) {
 }
 
 @Composable
-private fun ImportAudioButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
-    Card(
-        onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+private fun ImportAudioButton(
+    onClick: () -> Unit,
+    onYouTube: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier) {
+        Card(
+            onClick = onClick,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer
+            )
         ) {
-            Icon(
-                Icons.Default.LibraryMusic,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Text(
-                "Import music file",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    Icons.Default.LibraryMusic,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    "Import music file",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+        }
+        if (onYouTube != null) {
+            TextButton(
+                onClick = onYouTube,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Play from YouTube link")
+            }
         }
     }
 }

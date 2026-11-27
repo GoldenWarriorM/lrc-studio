@@ -41,7 +41,13 @@ data class AppSettings(
     val braccatoUntaggedLeft: Boolean = false,
     val skipStandalonePunctuation: Boolean = true,
     /** Export format while word-level sync is on: "elrc" or "ttml". */
-    val richsyncFormat: String = "elrc"
+    val richsyncFormat: String = "elrc",
+    /** Auto-sync runs vocal separation before alignment; on by default. */
+    val autoSyncSeparateVocals: Boolean = true,
+    /** Auto-sync splits aligned words into syllables; on by default. */
+    val autoSyncSyllables: Boolean = true,
+    /** Alignment checkpoint id; Composer's English post-train is the default. */
+    val autoSyncAlignmentModel: String = "hubertfa-pt-fullh-s12000"
 )
 
 class SettingsRepository(private val storageDir: String) {
@@ -243,6 +249,38 @@ class SettingsRepository(private val storageDir: String) {
         _settings.value = _settings.value.copy(
             skipStandalonePunctuation = !_settings.value.skipStandalonePunctuation
         )
+        saveToDisk()
+    }
+
+    fun toggleAutoSyncSeparateVocals() {
+        _settings.value = _settings.value.copy(
+            autoSyncSeparateVocals = !_settings.value.autoSyncSeparateVocals
+        )
+        saveToDisk()
+    }
+
+    fun setAutoSyncSeparateVocals(enabled: Boolean) {
+        if (_settings.value.autoSyncSeparateVocals == enabled) return
+        _settings.value = _settings.value.copy(autoSyncSeparateVocals = enabled)
+        saveToDisk()
+    }
+
+    fun toggleAutoSyncSyllables() {
+        _settings.value = _settings.value.copy(
+            autoSyncSyllables = !_settings.value.autoSyncSyllables
+        )
+        saveToDisk()
+    }
+
+    fun setAutoSyncSyllables(enabled: Boolean) {
+        if (_settings.value.autoSyncSyllables == enabled) return
+        _settings.value = _settings.value.copy(autoSyncSyllables = enabled)
+        saveToDisk()
+    }
+
+    fun setAutoSyncAlignmentModel(modelId: String) {
+        if (_settings.value.autoSyncAlignmentModel == modelId) return
+        _settings.value = _settings.value.copy(autoSyncAlignmentModel = modelId)
         saveToDisk()
     }
 

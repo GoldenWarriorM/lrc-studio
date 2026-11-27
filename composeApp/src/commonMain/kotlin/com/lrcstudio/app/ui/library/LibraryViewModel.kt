@@ -1,6 +1,5 @@
 package com.lrcstudio.app.ui.library
 
-import com.lrcstudio.app.data.model.LrcLine
 import com.lrcstudio.app.data.model.Song
 import com.lrcstudio.app.data.repository.SongRepository
 import com.lrcstudio.app.data.parser.LrcParser
@@ -43,9 +42,8 @@ class LibraryViewModel(
     }
 
     fun createSongFromPastedText(text: String): Song {
-        val lines = text.lines()
-            .filter { it.isNotBlank() }
-            .mapIndexed { i, line -> LrcLine(text = line.trim(), index = i) }
+        // A full LRC can be pasted here as-is: its stamps become real timings.
+        val lines = LrcParser.parsePasted(text)
 
         val song = Song(
             id = "",

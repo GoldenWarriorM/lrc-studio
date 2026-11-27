@@ -18,6 +18,9 @@ internal fun initPlatformContext(context: Context) {
     }
 }
 
+/** Application context for background services; null before the app resolved its storage. */
+internal fun appContextOrNull(): Context? = appContext
+
 actual fun readTextFile(path: String): String? {
     return try {
         File(path).takeIf { it.exists() }?.readText()

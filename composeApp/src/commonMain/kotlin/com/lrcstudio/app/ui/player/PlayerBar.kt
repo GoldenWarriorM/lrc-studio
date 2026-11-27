@@ -51,6 +51,11 @@ fun PlayerBar(
     onSpeedClick: () -> Unit = {},
     compactControls: Boolean = false,
     speedBelowSeek: Boolean = false,
+    /** Auto-sync cached a separated vocal for this track. */
+    stemAvailable: Boolean = false,
+    /** The player is on the separated vocal instead of the full mix. */
+    usingStem: Boolean = false,
+    onToggleStem: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val speeds = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
@@ -226,6 +231,33 @@ fun PlayerBar(
                     style = MaterialTheme.typography.labelSmall,
                     color = onSurfaceVariant
                 )
+
+                // Lives on the timeline row: the source of what is playing is a
+                // property of the seek position, and the pill keeps its width.
+                if (stemAvailable) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .height(24.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (usingStem) primary.copy(alpha = 0.22f)
+                                else onSurfaceVariant.copy(alpha = 0.12f)
+                            )
+                            .clickable { onToggleStem() }
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (usingStem) "Vocal" else "Mix",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = if (usingStem) primary else onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             }
 
             if (speedBelowSeek) {
