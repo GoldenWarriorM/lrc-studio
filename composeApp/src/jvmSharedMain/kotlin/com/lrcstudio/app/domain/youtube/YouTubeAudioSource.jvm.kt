@@ -5,7 +5,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,9 +30,12 @@ import org.schabi.newpipe.extractor.utils.JavaScript
 import org.schabi.newpipe.extractor.utils.JavaScriptInterpreter
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URI
-import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 actual fun createYouTubeAudioSource(storageDir: String): YouTubeAudioSource =
     NewPipeYouTubeSource(storageDir)
@@ -194,16 +201,162 @@ private class NewPipeYouTubeSource(private val storageDir: String) : YouTubeAudi
         )
     }
 
-    /** Streams [url] to `<cache>/<video>/audio.<ext>.part` and returns the file. */
-    private fun downloadStream(url: String, onProgress: (Float) -> Unit): File {
+    /**
+     * Streams [url] to `<cache>/download.part` and returns the file.
+     *
+     * A single connection is the slow part: YouTube throttles one stream well
+     * below the link's bandwidth, which is why yt-dlp downloads in several
+     * pieces at once. The track is fetched as parallel byte ranges and written
+     * into one file; servers that ignore `Range` (or return a short part) drop
+     * back to the plain single-stream download.
+     */
+    private suspend fun downloadStream(url: String, onProgress: (Float) -> Unit): File {
         val temporary = File(cacheDir, "download.part")
         temporary.parentFile?.mkdirs()
-        val connection = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20_000
-            readTimeout = 30_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", BROWSER_USER_AGENT)
-            setRequestProperty("Accept", "*/*")
+        val total = probeContentLength(url)
+        if (total >= PARALLEL_THRESHOLD_BYTES) {
+            try {
+                downloadRanged(url, temporary, total, onProgress)
+                return temporary
+            } catch (cancelled: CancellationException) {
+                temporary.delete()
+                throw cancelled
+            } catch (_: Exception) {
+                temporary.delete()
+            }
+            coroutineContext.ensureActive()
+        }
+        downloadSingle(url, temporary, onProgress)
+        return temporary
+    }
+
+    /** Size of [url] from a one-byte range request; -1 when the server hides it. */
+    private fun probeContentLength(url: String): Long {
+        val connection = openStreamConnection(url).apply {
+            setRequestProperty("Range", "bytes=0-0")
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        return try {
+            if (connection.responseCode == HTTP_PARTIAL_CONTENT) {
+                connection.getHeaderField("Content-Range")
+                    ?.substringAfterLast('/')
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?: -1L
+            } else {
+                // No ranges: do not start a parallel run that cannot work.
+                -1L
+            }
+        } catch (_: Exception) {
+            -1L
+        } finally {
+            runCatching { connection.disconnect() }
+        }
+    }
+
+    private suspend fun downloadRanged(
+        url: String,
+        target: File,
+        total: Long,
+        onProgress: (Float) -> Unit
+    ) = coroutineScope {
+        val parts = PARALLEL_CONNECTIONS
+            .coerceAtMost((total / MIN_CHUNK_BYTES).toInt())
+            .coerceAtLeast(2)
+        val chunk = (total + parts - 1) / parts
+        val written = AtomicLong(0L)
+        val reportedAt = AtomicLong(0L)
+        val connections = Collections.synchronizedList(mutableListOf<HttpURLConnection>())
+        val watcher = coroutineContext[Job]?.invokeOnCompletion {
+            synchronized(connections) { connections.forEach { runCatching { it.disconnect() } } }
+        }
+        try {
+            RandomAccessFile(target, "rw").use { it.setLength(total) }
+            try {
+                (0 until parts).map { index ->
+                    val start = index * chunk
+                    val end = minOf(start + chunk, total) - 1
+                    async(Dispatchers.IO) {
+                        copyRange(url, target, start, end, total, written, reportedAt, connections, onProgress)
+                    }
+                }.awaitAll()
+            } catch (error: Exception) {
+                // Unblock the sibling reads so a failed part falls back quickly.
+                synchronized(connections) { connections.forEach { runCatching { it.disconnect() } } }
+                throw error
+            }
+            onProgress(1f)
+        } finally {
+            watcher?.dispose()
+            synchronized(connections) {
+                connections.forEach { runCatching { it.disconnect() } }
+                connections.clear()
+            }
+        }
+    }
+
+    private fun copyRange(
+        url: String,
+        target: File,
+        start: Long,
+        end: Long,
+        total: Long,
+        written: AtomicLong,
+        reportedAt: AtomicLong,
+        connections: MutableList<HttpURLConnection>,
+        onProgress: (Float) -> Unit
+    ) {
+        val connection = openStreamConnection(url).apply {
+            setRequestProperty("Range", "bytes=$start-$end")
+            setRequestProperty("Accept-Encoding", "identity")
+            connections += this
+        }
+        try {
+            val code = connection.responseCode
+            if (code != HTTP_PARTIAL_CONTENT) {
+                throw IllegalStateException("Range request returned HTTP $code")
+            }
+            val expected = end - start + 1
+            var received = 0L
+            RandomAccessFile(target, "rw").use { file ->
+                file.seek(start)
+                connection.inputStream.use { input ->
+                    val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                    while (received < expected) {
+                        val wanted = minOf(buffer.size.toLong(), expected - received).toInt()
+                        val read = input.read(buffer, 0, wanted)
+                        if (read < 0) break
+                        file.write(buffer, 0, read)
+                        received += read
+                        reportProgress(written.addAndGet(read.toLong()), total, reportedAt, onProgress)
+                    }
+                }
+            }
+            if (received != expected) throw IllegalStateException("Short range read")
+        } finally {
+            connections.remove(connection)
+            runCatching { connection.disconnect() }
+        }
+    }
+
+    /** Throttles progress updates: several parts report concurrently. */
+    private fun reportProgress(
+        copied: Long,
+        total: Long,
+        reportedAt: AtomicLong,
+        onProgress: (Float) -> Unit
+    ) {
+        val now = System.currentTimeMillis()
+        val last = reportedAt.get()
+        if (now - last < 100L) return
+        if (!reportedAt.compareAndSet(last, now)) return
+        onProgress((copied.toFloat() / total).coerceIn(0f, 0.99f))
+    }
+
+    /** Plain single-stream fallback, used when the server serves no ranges. */
+    private fun downloadSingle(url: String, temporary: File, onProgress: (Float) -> Unit) {
+        val connection = openStreamConnection(url).apply {
+            setRequestProperty("Accept-Encoding", "identity")
         }
         try {
             val code = connection.responseCode
@@ -212,7 +365,7 @@ private class NewPipeYouTubeSource(private val storageDir: String) : YouTubeAudi
             var copied = 0L
             connection.inputStream.use { input ->
                 FileOutputStream(temporary).use { output ->
-                    val buffer = ByteArray(1 shl 16)
+                    val buffer = ByteArray(STREAM_BUFFER_BYTES)
                     while (true) {
                         val read = input.read(buffer)
                         if (read < 0) break
@@ -222,11 +375,19 @@ private class NewPipeYouTubeSource(private val storageDir: String) : YouTubeAudi
                     }
                 }
             }
-            return temporary
         } finally {
             connection.disconnect()
         }
     }
+
+    private fun openStreamConnection(url: String): HttpURLConnection =
+        (URI(url).toURL().openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20_000
+            readTimeout = 30_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", BROWSER_USER_AGENT)
+            setRequestProperty("Accept", "*/*")
+        }
 
     @Serializable
     private data class CachedMeta(
@@ -247,6 +408,11 @@ private class NewPipeYouTubeSource(private val storageDir: String) : YouTubeAudi
 
     private companion object {
         const val META_FILE = "meta.json"
+        const val HTTP_PARTIAL_CONTENT = 206
+        const val PARALLEL_CONNECTIONS = 4
+        const val MIN_CHUNK_BYTES = 1L shl 20
+        const val PARALLEL_THRESHOLD_BYTES = 2L shl 20
+        const val STREAM_BUFFER_BYTES = 1 shl 17
         const val BROWSER_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
