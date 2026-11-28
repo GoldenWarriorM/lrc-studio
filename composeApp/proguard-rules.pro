@@ -48,3 +48,10 @@
 # never takes that path on Android, and sun.misc.Cleaner does not exist there.
 -dontwarn sun.misc.**
 -dontwarn pl.edu.icm.jlargearrays.**
+
+# ONNX Runtime's JNI layer resolves OnnxTensor, TensorInfo and the other Java
+# classes by name and caches their method ids. Renamed by R8 they come back
+# null and the JNI aborts the process, which is why auto-sync only crashed in
+# release builds (debug is not minified).
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
